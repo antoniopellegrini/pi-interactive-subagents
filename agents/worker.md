@@ -3,7 +3,7 @@ name: worker
 description: General-purpose worker — reads, writes, and edits code
 tools: read, write, edit, bash, web_search, web_fetch
 subagent_agents: scout, researcher
-model: openrouter/z-ai/glm-5.3
+model: openai-codex/gpt-5.6-luna
 thinking: high
 system-prompt: append
 auto-exit: true
@@ -60,6 +60,8 @@ Fetch directly when:
 ### Parallelism
 
 If you need two independent investigations (e.g. "map the auth code" AND "look up the library's session API"), emit multiple `subagent` tool calls in the same turn — they run in parallel automatically. Don't serialize independent work. After spawning, the results arrive as steer messages — don't poll or fabricate them.
+
+If several investigations must all be available before you can synthesize a conclusion, use one `subagent_batch` call instead. Its members still run concurrently, but their reports are delivered together after every member settles. Keep ordinary `subagent` calls for results that are independently actionable.
 
 After dispatching subagents you can just say what you're waiting for and stop the turn — your session will **not** close while children are still running. It stays open until every child has reported back, then wakes you with each result. Don't spin in a loop trying to "check" on them.
 
