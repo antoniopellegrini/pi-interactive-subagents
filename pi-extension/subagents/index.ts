@@ -97,7 +97,10 @@ const SubagentParams = Type.Object({
       "Which agent to spawn (e.g. 'worker', 'scout', 'researcher'). This loads the agent's " +
       "fixed profile — its model, tool loadout, and system prompt. Must be one of the available agents.",
   }),
-  task: Type.String({ description: "Task/prompt for the sub-agent" }),
+  task: Type.String({
+    description:
+      "Task/prompt for the sub-agent. Keep it scoped and include exact target paths when known so the agent does not spend time rediscovering them.",
+  }),
   name: Type.Optional(
     Type.String({
       description:
@@ -109,7 +112,7 @@ const SubagentParams = Type.Object({
   cwd: Type.Optional(
     Type.String({
       description:
-        "Working directory for the sub-agent. The agent starts in this folder and picks up its local .pi/ config, CLAUDE.md, skills, and extensions. Use for role-specific subfolders.",
+        "Working directory for the sub-agent. The agent starts in this folder and picks up its local .pi/ config, CLAUDE.md, skills, and extensions. Set this to the closest known repository or target directory instead of asking the agent to locate it.",
     }),
   ),
 });
@@ -123,7 +126,7 @@ const SubagentBatchParams = Type.Object({
   tasks: Type.Array(SubagentParams, {
     minItems: 2,
     description:
-      "Subagents to launch concurrently. Their results are buffered and delivered together after every task settles.",
+      "Subagents to launch concurrently. Their results are buffered and delivered together after every task settles. Give each member the closest known cwd and a narrow task with exact paths when possible.",
   }),
 });
 
@@ -2093,11 +2096,13 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       "Launch two or more subagents concurrently and join their delivery. " +
       "The call returns immediately after launch, but completed member results are buffered: the harness wakes you exactly once, after every member has settled. " +
       "Use this when the reports must be compared or synthesized before responding. Use separate subagent calls when each result is independently actionable. " +
+      "For file investigations, set each member's cwd to the closest known repository or target directory and include exact paths in its task. " +
       "A failed member does not fail fast; the batch waits for the remaining members and then delivers successes and failures together. " +
-      "Do not poll for completion or respond using partial results.",
+      "After launch, acknowledge it in one short line and end the turn. Do not poll for completion or respond using partial results.",
     promptSnippet:
       "Launch multiple subagents concurrently but deliver their results together after all settle. " +
       "Use for coupled investigations that require one synthesis; use subagent for independently actionable results. " +
+      "Use a precise cwd and exact paths to avoid redundant discovery. After launch, acknowledge it in one short line and end the turn. " +
       "Do not poll or respond from partial results.",
     parameters: SubagentBatchParams,
 
@@ -2180,7 +2185,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               `Subagent batch "${batch.name}" launched ${started.length}/${params.tasks.length} members concurrently` +
               `${failedToLaunch ? ` (${failedToLaunch} failed to launch)` : ""}. ` +
               "Member results are buffered and will be delivered together after every member settles. " +
-              "Do not poll or respond from partial results.",
+              "Acknowledge this launch in one short line, then end your turn and wait. Do not poll or respond from partial results.",
           },
         ],
         details: {

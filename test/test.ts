@@ -1911,6 +1911,16 @@ describe("tool registration", () => {
       ["agent", "task"],
     );
     assert.match(batchTool.description, /exactly once/i);
+    assert.match(batchTool.description, /closest known repository or target directory/i);
+    assert.match(batchTool.description, /acknowledge it in one short line/i);
+    assert.match(
+      batchTool.parameters.properties.tasks.items.properties.task.description,
+      /exact target paths/i,
+    );
+    assert.match(
+      batchTool.parameters.properties.tasks.items.properties.cwd.description,
+      /closest known repository or target directory/i,
+    );
   });
 
   it("buffers joined results until every batch member settles", () => {
@@ -1973,6 +1983,7 @@ describe("tool registration", () => {
 
     assert.equal(result.details.started, 0);
     assert.equal(result.details.failedToLaunch, 2);
+    assert.match(result.content[0].text, /acknowledge this launch in one short line/i);
     assert.equal(sentMessages.length, 1);
     assert.match(sentMessages[0].message.content, /## first/);
     assert.match(sentMessages[0].message.content, /## second/);
