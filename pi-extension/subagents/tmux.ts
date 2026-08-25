@@ -29,10 +29,29 @@ function hasCommand(command: string): boolean {
 
   let available = false;
   try {
-    execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
+    // Do not use `sh -c "command -v ..."` on Windows. Pi may be launched
+    // from PowerShell, where Git's sh.exe is not necessarily on PATH even
+    // though the executable we need is. This is especially common with
+    // psmux, whose tmux.exe compatibility alias is on PATH independently.
+    if (process.platform === "win32") {
+      execFileSync("where.exe", [command], { stdio: "ignore" });
+    } else {
+      execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
+    }
     available = true;
   } catch {
-    available = false;
+    // `where.exe` is not present in some MSYS environments. The executable
+    // check keeps the detector working there as well.
+    if (process.platform === "win32") {
+      try {
+        execFileSync(command, ["-V"], { stdio: "ignore" });
+        available = true;
+      } catch {
+        available = false;
+      }
+    } else {
+      available = false;
+    }
   }
 
   commandAvailability.set(command, available);
@@ -44,7 +63,12 @@ function hasCommand(command: string): boolean {
  * `TMUX` is set by tmux in every process it spawns (shell or pane).
  */
 export function isTmuxAvailable(): boolean {
-  return !!process.env.TMUX && hasCommand("tmux");
+  // psmux intentionally exposes the standard TMUX variables. Keep its
+  // explicit variables as a fallback for launchers that preserve psmux's
+  // session metadata but drop TMUX while starting a Windows process.
+  const insideMux =
+    !!process.env.TMUX || !!process.env.PSMUX_SESSION || !!process.env.PSMUX_TARGET_SESSION;
+  return insideMux && hasCommand("tmux");
 }
 
 export function isMuxAvailable(): boolean {
@@ -61,10 +85,109 @@ function requireTmux(): void {
   }
 }
 
+/**
+ * Resolve the pane that owns the orchestrating Pi process. Normally psmux
+ * provides the same TMUX_PANE variable as tmux. The session fallback is for
+ * Windows launchers that only preserve PSMUX_SESSION metadata.
+ */
+function getParentPane(): string | undefined {
+  if (process.env.TMUX_PANE) {
+    return process.env.TMUX_PANE;
+  }
+
+  const session = process.env.PSMUX_TARGET_SESSION ?? process.env.PSMUX_SESSION;
+  if (!session) return undefined;
+
+  try {
+    const output = execFileSync(
+      "tmux",
+      ["list-panes", "-t", session, "-F", "#{pane_id} #{pane_active}"],
+      { encoding: "utf8" },
+    );
+    const panes = output
+      .trim()
+      .split(/\r?\n/)
+      .map((line) => line.trim().split(/\s+/))
+      .filter(([pane]) => pane?.startsWith("%"));
+    return panes.find(([, active]) => active === "1")?.[0] ?? panes[0]?.[0];
+  } catch {
+    return undefined;
+  }
+}
+
 // ── Shell helpers ──
 
 export function shellEscape(s: string): string {
   return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * Convert a native Windows path to the POSIX form accepted by Git Bash.
+ * psmux commonly starts PowerShell panes, and `bash 'C:\\path'` loses the
+ * backslashes when PowerShell hands the argument to bash. `/c/path` works
+ * from both PowerShell and Git Bash while still referring to the same file.
+ */
+function bashPath(filePath: string): string {
+  if (process.platform !== "win32") return filePath;
+
+  const normalized = filePath.replace(/\\/g, "/");
+  const drivePath = normalized.match(/^([A-Za-z]):(\/.*)?$/);
+  if (drivePath) {
+    return `/${drivePath[1].toLowerCase()}${drivePath[2] ?? ""}`;
+  }
+  return normalized;
+}
+
+function powershellQuote(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/** Find Git Bash, avoiding Windows' WSL `bash.exe` app alias. */
+function findWindowsBash(): string | undefined {
+  if (process.platform !== "win32") return undefined;
+
+  const programFiles = process.env.ProgramFiles;
+  const programFilesX86 = process.env["ProgramFiles(x86)"];
+  const candidates = [
+    process.env.PI_SUBAGENT_BASH,
+    programFiles && join(programFiles, "Git", "usr", "bin", "bash.exe"),
+    programFiles && join(programFiles, "Git", "bin", "bash.exe"),
+    programFilesX86 && join(programFilesX86, "Git", "usr", "bin", "bash.exe"),
+    programFilesX86 && join(programFilesX86, "Git", "bin", "bash.exe"),
+  ].filter((candidate): candidate is string => !!candidate);
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  try {
+    const paths = execFileSync("where.exe", ["bash"], { encoding: "utf8" })
+      .split(/\r?\n/)
+      .map((path) => path.trim())
+      .filter((path) => /[\\/]Git[\\/](usr[\\/]bin|bin)[\\/]bash\.exe$/i.test(path));
+    return paths.find((path) => existsSync(path));
+  } catch {
+    return undefined;
+  }
+}
+
+/** Build a command that works in psmux's default PowerShell panes. */
+function runBashScriptCommand(scriptPath: string): string {
+  if (process.platform !== "win32") {
+    return `bash ${shellEscape(scriptPath)}`;
+  }
+
+  const posixScriptPath = bashPath(scriptPath);
+  const bashExecutable = findWindowsBash();
+  if (!bashExecutable) {
+    return `bash ${shellEscape(posixScriptPath)}`;
+  }
+
+  // A non-login Git Bash started from PowerShell does not initialize its
+  // POSIX PATH, so wrappers such as pi cannot find sed/dirname/uname. The
+  // login flag restores Git Bash's normal command environment.
+  const psCommand = `& ${powershellQuote(bashExecutable.replace(/\\/g, "/"))} --login ${powershellQuote(posixScriptPath)}`;
+  return `powershell.exe -NoProfile -Command ${powershellQuote(psCommand)}`;
 }
 
 // ── Pane layout ──
@@ -88,7 +211,7 @@ let rebalanceTimer: ReturnType<typeof setTimeout> | null = null;
  */
 function rebalanceSurfaces(hintPane?: string): void {
   // Prefer the parent pi pane (stable; survives a closing subagent pane).
-  const target = process.env.TMUX_PANE ?? hintPane;
+  const target = getParentPane() ?? hintPane;
   if (!target) return;
   if (rebalanceTimer) clearTimeout(rebalanceTimer);
   rebalanceTimer = setTimeout(() => {
@@ -115,7 +238,7 @@ function rebalanceSurfaces(hintPane?: string): void {
  */
 export function createSurface(name: string): string {
   void name; // tmux panes are not named; the pi process inside shows its own title.
-  return createSurfaceSplit(name, "right", process.env.TMUX_PANE);
+  return createSurfaceSplit(name, "right", getParentPane());
 }
 
 /**
@@ -198,7 +321,7 @@ export function sendLongCommand(
   writeFileSync(scriptPath, scriptParts.join("\n") + "\n", {
     mode: 0o755,
   });
-  sendCommand(surface, `bash ${shellEscape(scriptPath)}`);
+  sendCommand(surface, runBashScriptCommand(scriptPath));
   return scriptPath;
 }
 

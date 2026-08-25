@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { visibleWidth } from "@mariozechner/pi-tui";
@@ -1066,6 +1066,27 @@ describe("status.ts", () => {
 });
 
 describe("subagent discovery", () => {
+  describe("resolveSubagentPaths", () => {
+    it("preserves an absolute cwd instead of joining it to the current directory", () => {
+      const absoluteCwd = resolve(process.cwd(), "nested", "project");
+      const result = subagentsModule.__test__.resolveSubagentPaths(
+        { agent: "scout", task: "test", cwd: absoluteCwd },
+        null,
+      );
+
+      assert.equal(result.effectiveCwd, absoluteCwd);
+    });
+
+    it("resolves a relative cwd from the current directory", () => {
+      const result = subagentsModule.__test__.resolveSubagentPaths(
+        { agent: "scout", task: "test", cwd: join("nested", "project") },
+        null,
+      );
+
+      assert.equal(result.effectiveCwd, resolve(process.cwd(), "nested", "project"));
+    });
+  });
+
   const testApi = (subagentsModule as any).__test__;
 
   it("loads session-mode from frontmatter", async () => {
