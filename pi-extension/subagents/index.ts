@@ -628,9 +628,11 @@ interface SubagentBatchState {
   armed: boolean;
   delivered: boolean;
   members: Map<number, SubagentBatchMemberResult>;
+  running: Map<number, RunningSubagent>;
 }
 
 const batchMembership = new WeakMap<object, { batch: SubagentBatchState; index: number }>();
+const activeBatches = new Set<SubagentBatchState>();
 
 function formatBatchResult(batch: SubagentBatchState): string {
   const members = [...batch.members.values()].sort((a, b) => a.index - b.index);
@@ -652,6 +654,7 @@ function deliverBatchIfReady(batch: SubagentBatchState, pi: ExtensionAPI): void 
   if (batch.delivered || !batch.armed || batch.members.size !== batch.expected) return;
 
   batch.delivered = true;
+  activeBatches.delete(batch);
   const members = [...batch.members.values()].sort((a, b) => a.index - b.index);
   pi.sendMessage(
     {
@@ -690,6 +693,7 @@ function settleBatchMember(
   pi: ExtensionAPI,
 ): void {
   if (batch.delivered || batch.members.has(member.index)) return;
+  batch.running?.delete(member.index);
   batch.members.set(member.index, member);
   deliverBatchIfReady(batch, pi);
 }
@@ -758,6 +762,10 @@ let statusInterval: ReturnType<typeof setInterval> | null = null;
 
 function formatElapsedMMSS(startTime: number): string {
   const seconds = Math.floor((Date.now() - startTime) / 1000);
+  return formatDurationMMSS(seconds);
+}
+
+function formatDurationMMSS(seconds: number): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
@@ -823,26 +831,83 @@ function borderBottom(width: number): string {
   return `${ACCENT}╰${"─".repeat(inner)}╯${RST}`;
 }
 
-function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): string[] {
+function renderRunningSubagentLine(
+  agent: RunningSubagent,
+  width: number,
+  indent = "",
+): string {
+  const elapsed = formatElapsedMMSS(agent.startTime);
+  const agentTag = agent.agent ? ` (${agent.agent})` : "";
+  const snapshot = classifyStatus(agent.statusState, Date.now());
+  const icon = widgetIcon(snapshot.kind);
+  const left = ` ${indent}${icon} ${elapsed}  ${agent.name}${agentTag} `;
+  const right = statusConfig.enabled
+    ? formatWidgetRightLabel(snapshot)
+    : agent.cli === "claude"
+      ? " running… "
+      : " starting… ";
+  return borderLine(left, right, width);
+}
+
+function renderSettledBatchMemberLine(
+  member: SubagentBatchMemberResult,
+  width: number,
+): string {
+  const failed = member.launchError != null || member.result?.exitCode !== 0;
+  const icon = failed ? `${ICON_RED}×${RST}` : `${ICON_GREEN}✓${RST}`;
+  const elapsed = member.result ? formatDurationMMSS(member.result.elapsed) : "--:--";
+  const agentTag = member.agent ? ` (${member.agent})` : "";
+  const left = `   ${icon} ${elapsed}  ${member.name}${agentTag} `;
+  const status = member.launchError
+    ? " failed to launch · waiting for batch "
+    : failed
+      ? " failed · waiting for batch "
+      : " finished · waiting for batch ";
+  return borderLine(left, status, width);
+}
+
+function renderSubagentWidgetLines(
+  agents: RunningSubagent[],
+  width: number,
+  batches: Iterable<SubagentBatchState> = [],
+): string[] {
   const count = agents.length;
   const title = "Subagents";
   const info = `${count} running`;
-
   const lines: string[] = [borderTop(title, info, width)];
 
-  for (const agent of agents) {
-    const elapsed = formatElapsedMMSS(agent.startTime);
-    const agentTag = agent.agent ? ` (${agent.agent})` : "";
-    const snapshot = classifyStatus(agent.statusState, Date.now());
-    const icon = widgetIcon(snapshot.kind);
-    const left = ` ${icon} ${elapsed}  ${agent.name}${agentTag} `;
-    const right = statusConfig.enabled
-      ? formatWidgetRightLabel(snapshot)
-      : agent.cli === "claude"
-        ? " running… "
-        : " starting… ";
+  const batchList = Array.from(batches).filter((batch) => !batch.delivered);
+  const batchedRunningIds = new Set(
+    batchList.flatMap((batch) => Array.from(batch.running?.values() ?? [], (agent) => agent.id)),
+  );
+  const independentAgents = agents.filter((agent) => !batchedRunningIds.has(agent.id));
 
-    lines.push(borderLine(left, right, width));
+  if (independentAgents.length > 0 && batchList.length > 0) {
+    lines.push(borderLine(" Independent ", ` ${independentAgents.length} running `, width));
+  }
+  for (const agent of independentAgents) {
+    lines.push(renderRunningSubagentLine(agent, width));
+  }
+
+  for (const [batchIndex, batch] of batchList.entries()) {
+    if (independentAgents.length > 0 || batchIndex > 0) {
+      lines.push(borderLine("", "", width));
+    }
+    lines.push(borderLine(
+      ` Batch: ${batch.name} `,
+      ` ${batch.members.size}/${batch.expected} finished `,
+      width,
+    ));
+
+    for (let index = 0; index < batch.expected; index += 1) {
+      const running = batch.running?.get(index);
+      if (running) {
+        lines.push(renderRunningSubagentLine(running, width, "  "));
+        continue;
+      }
+      const settled = batch.members.get(index);
+      if (settled) lines.push(renderSettledBatchMemberLine(settled, width));
+    }
   }
 
   lines.push(borderBottom(width));
@@ -852,7 +917,7 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
 function updateWidget() {
   if (!latestCtx?.hasUI) return;
 
-  if (runningSubagents.size === 0) {
+  if (runningSubagents.size === 0 && activeBatches.size === 0) {
     latestCtx.ui.setWidget("subagent-status", undefined);
     if (widgetInterval) {
       clearInterval(widgetInterval);
@@ -868,7 +933,11 @@ function updateWidget() {
       return {
         invalidate() {},
         render(width: number) {
-          return renderSubagentWidgetLines(Array.from(runningSubagents.values()), width);
+          return renderSubagentWidgetLines(
+            Array.from(runningSubagents.values()),
+            width,
+            activeBatches,
+          );
         },
       };
     },
@@ -1780,6 +1849,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       agent.abortController?.abort();
     }
     runningSubagents.clear();
+    activeBatches.clear();
   });
 
   // The spawning tools are always registered here. Whether a child process can
@@ -1933,8 +2003,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Fire-and-forget: start watching in background
         watchSubagent(running, watcherAbort.signal)
           .then((result) => {
-            updateWidget(); // reflect removal from Map immediately
-
             const membership = batchMembership.get(params as object);
             if (membership) {
               settleBatchMember(
@@ -1948,8 +2016,11 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 },
                 pi,
               );
+              updateWidget();
               return;
             }
+
+            updateWidget(); // reflect removal from Map immediately
 
             const presentation = resolveResultPresentation(result, running.name);
 
@@ -1975,7 +2046,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             );
           })
           .catch((err) => {
-            updateWidget();
             const membership = batchMembership.get(params as object);
             if (membership) {
               settleBatchMember(
@@ -1989,8 +2059,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                 },
                 pi,
               );
+              updateWidget();
               return;
             }
+            updateWidget();
             pi.sendMessage(
               {
                 customType: "subagent_result",
@@ -2113,7 +2185,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         armed: false,
         delivered: false,
         members: new Map(),
+        running: new Map(),
       };
+      activeBatches.add(batch);
 
       const launches = await Promise.all(
         params.tasks.map(async (task, index) => {
@@ -2164,6 +2238,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               },
               pi,
             );
+          } else {
+            const running = runningSubagents.get(launch.details.id);
+            if (running && !batch.members.has(index)) batch.running.set(index, running);
           }
 
           return launch;
@@ -2171,6 +2248,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       );
 
       armBatch(batch, pi);
+      updateWidget();
       const started = launches.filter((launch) => launch.details?.status === "started");
       const failedToLaunch = launches.length - started.length;
       const names = launches.map((launch, index) =>

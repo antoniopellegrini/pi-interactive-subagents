@@ -1230,8 +1230,10 @@ describe("subagent discovery", () => {
   it("getToolExtensionPath maps custom tools and skips built-ins", () => {
     assert.equal(testApi.getToolExtensionPath("read"), undefined);
     assert.equal(testApi.getToolExtensionPath("bash"), undefined);
-    assert.ok(testApi.getToolExtensionPath("web_search")?.endsWith("web-search/index.ts"));
-    assert.ok(testApi.getToolExtensionPath("safe_bash")?.endsWith("tools/safe-bash.ts"));
+    const webSearchPath = testApi.getToolExtensionPath("web_search")?.replaceAll("\\", "/");
+    const safeBashPath = testApi.getToolExtensionPath("safe_bash")?.replaceAll("\\", "/");
+    assert.ok(webSearchPath?.endsWith("web-search/index.ts"));
+    assert.ok(safeBashPath?.endsWith("tools/safe-bash.ts"));
     // Spawning tools are registered by this extension itself.
     assert.ok(testApi.getToolExtensionPath("subagent")?.endsWith("index.ts"));
   });
@@ -2605,6 +2607,108 @@ describe("subagent startup delay", () => {
   });
 });
 describe("subagents widget rendering", () => {
+  it("labels batch members, shows progress, and retains finished members", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const now = 1_000_000;
+    const running = {
+      id: "batch-running",
+      name: "researcher",
+      task: "",
+      agent: "researcher",
+      surface: "s1",
+      startTime: now - 42_000,
+      sessionFile: "sess1",
+      statusState: createStatusState({ source: "pi", startTimeMs: now - 42_000 }),
+    };
+    const batch = {
+      name: "api-review",
+      expected: 3,
+      armed: true,
+      delivered: false,
+      running: new Map([[1, running]]),
+      members: new Map([
+        [
+          0,
+          {
+            index: 0,
+            name: "scout",
+            task: "",
+            agent: "scout",
+            result: {
+              name: "scout",
+              task: "",
+              summary: "done",
+              exitCode: 0,
+              elapsed: 18,
+            },
+          },
+        ],
+      ]),
+    };
+
+    withMockedNow(now, () => {
+      const output = testApi.renderSubagentWidgetLines([running], 120, [batch]).join("\n");
+      assert.match(output, /Batch: api-review/);
+      assert.match(output, /1\/3 finished/);
+      assert.match(output, /scout \(scout\)/);
+      assert.match(output, /00:18/);
+      assert.match(output, /finished · waiting for batch/);
+      assert.match(output, /researcher \(researcher\)/);
+      assert.match(output, /00:42/);
+      assert.doesNotMatch(output, /\[batch:/);
+    });
+  });
+
+  it("keeps independent runs separate from active batches", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const now = 1_000_000;
+    const independent = {
+      id: "independent",
+      name: "worker",
+      task: "",
+      surface: "s1",
+      startTime: now - 9_000,
+      sessionFile: "sess1",
+      statusState: createStatusState({ source: "pi", startTimeMs: now - 9_000 }),
+    };
+    const batched = {
+      ...independent,
+      id: "batched",
+      name: "scout",
+      surface: "s2",
+      sessionFile: "sess2",
+    };
+    const batch = {
+      name: "scan",
+      expected: 2,
+      armed: true,
+      delivered: false,
+      running: new Map([[0, batched]]),
+      members: new Map(),
+    };
+
+    withMockedNow(now, () => {
+      const output = testApi.renderSubagentWidgetLines(
+        [independent, batched],
+        100,
+        [batch],
+      ).join("\n");
+      assert.match(output, /Independent[^\n]*1 running/);
+      assert.match(output, /worker/);
+      assert.match(output, /Batch: scan/);
+      assert.match(output, /scout/);
+      assert.doesNotMatch(output, /\[batch:/);
+
+      const plainLines = output
+        .split("\n")
+        .map((line: string) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+      const workerLine = plainLines.findIndex((line: string) => line.includes("worker"));
+      const batchLine = plainLines.findIndex((line: string) => line.includes("Batch: scan"));
+      assert.equal(plainLines[workerLine + 1], `│${" ".repeat(98)}│`);
+      assert.ok(workerLine < batchLine, "independent runs should render before the batch section");
+    });
+  });
+
   it("keeps every rendered line within a very narrow width", () => {
     const testApi = (subagentsModule as any).__test__;
     assert.ok(testApi, "expected subagents test helpers to be exported");
