@@ -1213,7 +1213,7 @@ describe("subagent discovery", () => {
     const allowlist = testApi.buildSubagentToolAllowlist(worker.tools, { grantSpawning: true });
     assert.ok(allowlist, "expected an allowlist");
     const tools = new Set(allowlist!.split(","));
-    for (const t of ["subagent", "subagent_message", "subagents_list"]) {
+    for (const t of ["subagent", "subagent_batch", "subagent_message", "subagents_list"]) {
       assert.ok(tools.has(t), `expected spawning tool ${t} in worker allowlist`);
     }
     assert.ok(tools.has("bash"), "expected worker to keep bash");
@@ -1895,6 +1895,88 @@ describe("tool registration", () => {
     for (const gone of ["tools", "skills", "systemPrompt", "fork", "interactive", "resumeSessionId"]) {
       assert.equal(props[gone], undefined, `expected ${gone} param to be removed`);
     }
+  });
+
+  it("registers subagent_batch with a joined task list", () => {
+    const { api, registeredTools } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+
+    const batchTool = registeredTools.find((tool) => tool.name === "subagent_batch");
+    assert.ok(batchTool, "expected subagent_batch tool to be registered");
+    assert.deepEqual(Object.keys(batchTool.parameters.properties).sort(), ["name", "tasks"]);
+    assert.deepEqual(batchTool.parameters.required, ["tasks"]);
+    assert.equal(batchTool.parameters.properties.tasks.minItems, 2);
+    assert.deepEqual(
+      batchTool.parameters.properties.tasks.items.required.slice().sort(),
+      ["agent", "task"],
+    );
+    assert.match(batchTool.description, /exactly once/i);
+  });
+
+  it("buffers joined results until every batch member settles", () => {
+    const { api, sentMessages } = createMockExtensionApi();
+    const testApi = (subagentsModule as any).__test__;
+    const batch = {
+      name: "repo-scan",
+      expected: 2,
+      armed: false,
+      delivered: false,
+      members: new Map(),
+    };
+
+    testApi.settleBatchMember(batch, {
+      index: 1,
+      name: "backend",
+      task: "scan backend",
+      result: { name: "backend", task: "scan backend", summary: "Backend report", exitCode: 0, elapsed: 2 },
+    }, api);
+    testApi.settleBatchMember(batch, {
+      index: 0,
+      name: "frontend",
+      task: "scan frontend",
+      result: { name: "frontend", task: "scan frontend", summary: "Frontend report", exitCode: 0, elapsed: 1 },
+    }, api);
+
+    assert.equal(sentMessages.length, 0, "the batch must not wake the parent before launch is armed");
+    testApi.armBatch(batch, api);
+    assert.equal(sentMessages.length, 1, "the complete batch should wake the parent once");
+    assert.equal(sentMessages[0].options.triggerTurn, true);
+    assert.equal(sentMessages[0].options.deliverAs, "steer");
+    assert.ok(
+      sentMessages[0].message.content.indexOf("## frontend") <
+        sentMessages[0].message.content.indexOf("## backend"),
+      "results should retain task order rather than completion order",
+    );
+
+    testApi.armBatch(batch, api);
+    assert.equal(sentMessages.length, 1, "a completed batch must not deliver twice");
+  });
+
+  it("aggregates member launch failures instead of rejecting the batch", async () => {
+    const { api, registeredTools, sentMessages } = createMockExtensionApi();
+    (subagentsModule as any).default(api);
+    const batchTool = registeredTools.find((tool) => tool.name === "subagent_batch");
+
+    const result = await batchTool.execute(
+      "batch-1",
+      {
+        name: "invalid-batch",
+        tasks: [
+          { agent: "missing-a", name: "first", task: "first task" },
+          { agent: "missing-b", name: "second", task: "second task" },
+        ],
+      },
+      undefined,
+      undefined,
+      undefined,
+    );
+
+    assert.equal(result.details.started, 0);
+    assert.equal(result.details.failedToLaunch, 2);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].message.content, /## first/);
+    assert.match(sentMessages[0].message.content, /## second/);
+    assert.match(sentMessages[0].message.content, /0 succeeded, 2 failed/);
   });
 
   it("renders partial subagent tool-call args without throwing", () => {

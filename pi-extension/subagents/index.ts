@@ -114,6 +114,19 @@ const SubagentParams = Type.Object({
   ),
 });
 
+const SubagentBatchParams = Type.Object({
+  name: Type.Optional(
+    Type.String({
+      description: "Cosmetic name for this joined batch. Defaults to 'subagent-batch'.",
+    }),
+  ),
+  tasks: Type.Array(SubagentParams, {
+    minItems: 2,
+    description:
+      "Subagents to launch concurrently. Their results are buffered and delivered together after every task settles.",
+  }),
+});
+
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
 
 interface AgentDefaults {
@@ -157,6 +170,7 @@ interface ListedAgentDefinition extends AgentDefinition {
  */
 const SPAWNING_TOOLS = [
   "subagent",
+  "subagent_batch",
   "subagent_message",
   "subagents_list",
 ] as const;
@@ -594,6 +608,92 @@ interface SubagentResult {
   errorMessage?: string;
   /** Aggregate usage/model/tool stats parsed from the completed session file. */
   stats?: SessionStats;
+}
+
+interface SubagentBatchMemberResult {
+  index: number;
+  name: string;
+  task: string;
+  agent?: string;
+  result?: SubagentResult;
+  launchError?: string;
+}
+
+interface SubagentBatchState {
+  name: string;
+  expected: number;
+  armed: boolean;
+  delivered: boolean;
+  members: Map<number, SubagentBatchMemberResult>;
+}
+
+const batchMembership = new WeakMap<object, { batch: SubagentBatchState; index: number }>();
+
+function formatBatchResult(batch: SubagentBatchState): string {
+  const members = [...batch.members.values()].sort((a, b) => a.index - b.index);
+  const succeeded = members.filter((member) => member.result?.exitCode === 0).length;
+  const failed = members.length - succeeded;
+  const heading =
+    `Subagent batch "${batch.name}" settled (${members.length}/${batch.expected}; ` +
+    `${succeeded} succeeded, ${failed} failed).`;
+  const sections = members.map((member) => {
+    const body = member.launchError
+      ? `Launch failed: ${member.launchError}`
+      : member.result?.summary ?? "Subagent finished without a result.";
+    return `## ${member.name}\n${body}\n\nFollow up with subagent_message({ name: "${member.name}", message: "…" })`;
+  });
+  return [heading, ...sections].join("\n\n");
+}
+
+function deliverBatchIfReady(batch: SubagentBatchState, pi: ExtensionAPI): void {
+  if (batch.delivered || !batch.armed || batch.members.size !== batch.expected) return;
+
+  batch.delivered = true;
+  const members = [...batch.members.values()].sort((a, b) => a.index - b.index);
+  pi.sendMessage(
+    {
+      customType: "subagent_batch_result",
+      content: formatBatchResult(batch),
+      display: true,
+      details: {
+        name: batch.name,
+        expected: batch.expected,
+        members: members.map((item) => ({
+          index: item.index,
+          name: item.name,
+          task: item.task,
+          agent: item.agent,
+          ...(item.launchError ? { launchError: item.launchError } : {}),
+          ...(item.result
+            ? {
+                exitCode: item.result.exitCode,
+                elapsed: item.result.elapsed,
+                sessionFile: item.result.sessionFile,
+                sessionId: item.result.sessionId,
+                errorMessage: item.result.errorMessage,
+                stats: item.result.stats,
+              }
+            : {}),
+        })),
+      },
+    },
+    { triggerTurn: true, deliverAs: "steer" },
+  );
+}
+
+function settleBatchMember(
+  batch: SubagentBatchState,
+  member: SubagentBatchMemberResult,
+  pi: ExtensionAPI,
+): void {
+  if (batch.delivered || batch.members.has(member.index)) return;
+  batch.members.set(member.index, member);
+  deliverBatchIfReady(batch, pi);
+}
+
+function armBatch(batch: SubagentBatchState, pi: ExtensionAPI): void {
+  batch.armed = true;
+  deliverBatchIfReady(batch, pi);
 }
 
 /**
@@ -1141,6 +1241,9 @@ export const __test__ = {
   steerSubagent,
   handleSubagentSteer,
   resolveResultPresentation,
+  formatBatchResult,
+  settleBatchMember,
+  armBatch,
   resolveResumeLaunchBehavior,
   runningSubagents,
   formatElapsed,
@@ -1682,7 +1785,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   // + explicit -e). See launchSubagent().
 
   // ── subagent tool ──
-  pi.registerTool({
+  const subagentTool: any = {
       name: "subagent",
       label: "Subagent",
       description:
@@ -1829,6 +1932,22 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           .then((result) => {
             updateWidget(); // reflect removal from Map immediately
 
+            const membership = batchMembership.get(params as object);
+            if (membership) {
+              settleBatchMember(
+                membership.batch,
+                {
+                  index: membership.index,
+                  name: running.name,
+                  task: running.task,
+                  agent: running.agent,
+                  result,
+                },
+                pi,
+              );
+              return;
+            }
+
             const presentation = resolveResultPresentation(result, running.name);
 
             pi.sendMessage(
@@ -1854,6 +1973,21 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           })
           .catch((err) => {
             updateWidget();
+            const membership = batchMembership.get(params as object);
+            if (membership) {
+              settleBatchMember(
+                membership.batch,
+                {
+                  index: membership.index,
+                  name: running.name,
+                  task: running.task,
+                  agent: running.agent,
+                  launchError: err?.message ?? String(err),
+                },
+                pi,
+              );
+              return;
+            }
             pi.sendMessage(
               {
                 customType: "subagent_result",
@@ -1948,7 +2082,142 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         const text = typeof result.content[0]?.text === "string" ? result.content[0].text : "";
         return new Text(theme.fg("dim", text), 0, 0);
       },
-    });
+    };
+  pi.registerTool(subagentTool);
+
+  // ── subagent_batch tool ──
+  pi.registerTool({
+    name: "subagent_batch",
+    label: "Subagent Batch",
+    description:
+      "Launch two or more subagents concurrently and join their delivery. " +
+      "The call returns immediately after launch, but completed member results are buffered: the harness wakes you exactly once, after every member has settled. " +
+      "Use this when the reports must be compared or synthesized before responding. Use separate subagent calls when each result is independently actionable. " +
+      "A failed member does not fail fast; the batch waits for the remaining members and then delivers successes and failures together. " +
+      "Do not poll for completion or respond using partial results.",
+    promptSnippet:
+      "Launch multiple subagents concurrently but deliver their results together after all settle. " +
+      "Use for coupled investigations that require one synthesis; use subagent for independently actionable results. " +
+      "Do not poll or respond from partial results.",
+    parameters: SubagentBatchParams,
+
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      const batch: SubagentBatchState = {
+        name: params.name?.trim() || "subagent-batch",
+        expected: params.tasks.length,
+        armed: false,
+        delivered: false,
+        members: new Map(),
+      };
+
+      const launches = await Promise.all(
+        params.tasks.map(async (task, index) => {
+          const internalParams = { ...task };
+          batchMembership.set(internalParams, { batch, index });
+          let launch: any;
+          try {
+            launch = await subagentTool.execute(
+              `${toolCallId}-${index}`,
+              internalParams,
+              signal,
+              onUpdate,
+              ctx,
+            );
+          } catch (error: any) {
+            const launchError = error?.message ?? String(error);
+            settleBatchMember(
+              batch,
+              {
+                index,
+                name: internalParams.name?.trim() || internalParams.agent,
+                task: internalParams.task,
+                agent: internalParams.agent,
+                launchError,
+              },
+              pi,
+            );
+            return {
+              content: [{ type: "text", text: launchError }],
+              details: { error: launchError },
+            };
+          }
+
+          if (launch.details?.status !== "started") {
+            const launchError =
+              launch.details?.error ??
+              (typeof launch.content?.[0]?.text === "string"
+                ? launch.content[0].text
+                : "Unknown launch error");
+            settleBatchMember(
+              batch,
+              {
+                index,
+                name: internalParams.name?.trim() || internalParams.agent,
+                task: internalParams.task,
+                agent: internalParams.agent,
+                launchError,
+              },
+              pi,
+            );
+          }
+
+          return launch;
+        }),
+      );
+
+      armBatch(batch, pi);
+      const started = launches.filter((launch) => launch.details?.status === "started");
+      const failedToLaunch = launches.length - started.length;
+      const names = launches.map((launch, index) =>
+        launch.details?.name ?? params.tasks[index].name ?? params.tasks[index].agent,
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `Subagent batch "${batch.name}" launched ${started.length}/${params.tasks.length} members concurrently` +
+              `${failedToLaunch ? ` (${failedToLaunch} failed to launch)` : ""}. ` +
+              "Member results are buffered and will be delivered together after every member settles. " +
+              "Do not poll or respond from partial results.",
+          },
+        ],
+        details: {
+          name: batch.name,
+          status: "started",
+          expected: params.tasks.length,
+          started: started.length,
+          failedToLaunch,
+          members: names,
+        },
+      };
+    },
+
+    renderCall(args, theme) {
+      const name = args.name || "subagent-batch";
+      const count = Array.isArray(args.tasks) ? args.tasks.length : 0;
+      return new Text(
+        "○ " +
+          theme.fg("toolTitle", theme.bold(name)) +
+          theme.fg("dim", ` — ${count} joined subagents`),
+        0,
+        0,
+      );
+    },
+
+    renderResult(result, _opts, theme) {
+      const details = result.details as any;
+      return new Text(
+        theme.fg("accent", "⟳") +
+          " " +
+          theme.fg("toolTitle", theme.bold(details?.name ?? "subagent-batch")) +
+          theme.fg("dim", ` — ${details?.started ?? 0}/${details?.expected ?? 0} started`),
+        0,
+        0,
+      );
+    },
+  });
 
   // ── subagents_list tool ──
   pi.registerTool({
@@ -2456,6 +2725,51 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Render via Box for background + padding, with blank line above for separation
         const box = new Box(1, 1, bgFn);
         box.addChild(new Text(contentLines.join("\n"), 0, 0));
+        return ["", ...box.render(width)];
+      },
+    };
+  });
+
+  // ── subagent_batch_result message renderer ──
+  pi.registerMessageRenderer("subagent_batch_result", (message, options, theme) => {
+    const details = message.details as any;
+    const members = Array.isArray(details?.members) ? details.members : [];
+    if (!details) return undefined;
+
+    return {
+      render(width: number): string[] {
+        const failed = members.filter(
+          (member: any) => member.launchError || member.errorMessage || member.exitCode !== 0,
+        ).length;
+        const icon = failed ? theme.fg("warning", "!") : theme.fg("success", "✓");
+        const header =
+          `${icon} ${theme.fg("toolTitle", theme.bold(details.name ?? "subagent-batch"))} ` +
+          theme.fg(
+            "dim",
+            `— ${members.length}/${details.expected ?? members.length} settled` +
+              (failed ? ` · ${failed} failed` : ""),
+          );
+        const rawContent = typeof message.content === "string" ? message.content : "";
+        const body = rawContent.replace(/^Subagent batch[^\n]*\n\n?/, "");
+        const lines = [header];
+
+        if (options.expanded) {
+          for (const line of body.split("\n")) {
+            lines.push(truncateToWidth(line, Math.max(0, width - 6)));
+          }
+        } else {
+          const memberSummary = members
+            .map((member: any) => {
+              const memberFailed = member.launchError || member.errorMessage || member.exitCode !== 0;
+              return `${memberFailed ? "✗" : "✓"} ${member.name}`;
+            })
+            .join(" · ");
+          lines.push(theme.fg("dim", truncateToWidth(memberSummary, Math.max(0, width - 6))));
+          lines.push(theme.fg("muted", keyHint("app.tools.expand", "to expand")));
+        }
+
+        const box = new Box(1, 1, (text: string) => theme.bg("customMessageBg", text));
+        box.addChild(new Text(lines.join("\n"), 0, 0));
         return ["", ...box.render(width)];
       },
     };
